@@ -2,6 +2,7 @@ name: CI — verify and publish image
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -94,18 +95,34 @@ jobs:
           EOF_HEALTH
           test "$(docker exec smoke id -u)" -ne 0
           docker exec smoke id
-      - name: Tag registry image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Select and tag registry images
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
-          docker tag "devops-ci-app:${GITHUB_SHA}" "${IMAGE_NAME}:${GITHUB_SHA}"
-          docker tag "devops-ci-app:${GITHUB_SHA}" "${IMAGE_NAME}:latest"
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags=("$GITHUB_SHA" latest)
+          else
+            version="${GITHUB_REF_NAME#v}"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            tags=("$version")
+          fi
+          : > registry-tags.txt
+          for tag in "${tags[@]}"; do
+            image="${IMAGE_NAME}:${tag}"
+            docker tag "devops-ci-app:${GITHUB_SHA}" "$image"
+            printf '%s\n' "$image" >> registry-tags.txt
+          done
       - name: Log in to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Push image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
-          docker push "${IMAGE_NAME}:${GITHUB_SHA}"
-          docker push "${IMAGE_NAME}:latest"
+          set -euo pipefail
+          : > push-images.log
+          while IFS= read -r image; do
+            docker push "$image" | tee -a push-images.log
+          done < registry-tags.txt
+          grep -E 'digest: sha256:' push-images.log
